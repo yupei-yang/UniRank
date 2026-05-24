@@ -441,6 +441,78 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         # Case 1: Default grouped mode
         # --------------------------------------------------
         if not self.dynamic_num_samples:
+            # --------------------------------------------------
+            # Case 1.5: Query-level grouping mode (group_id)
+            # --------------------------------------------------
+            # If dataset provides 'group_id', we compute advantages within each group_id,
+            # instead of within (prompt, num_generations).
+            if (not self.dynamic_num_samples) and all(('group_id' in inp) for inp in inputs):
+                group_ids = gather_object([inp['group_id'] for inp in inputs])
+                assert len(group_ids) == rewards.shape[0], (len(group_ids), rewards.shape)
+
+                # Build group -> indices
+                group_to_indices = {}
+                for idx, gid in enumerate(group_ids):
+                    group_to_indices.setdefault(gid, []).append(idx)
+
+                # Compute baseline per group
+                rewards_device = rewards  # [N]
+                advantages = torch.zeros_like(rewards_device)
+
+                # Optionally for scale_rewards='group', compute std per group
+                group_stds = torch.zeros_like(rewards_device)
+
+                for gid, idxs in group_to_indices.items():
+                    idx_tensor = torch.tensor(idxs, device=device, dtype=torch.long)
+                    r_group = rewards_device[idx_tensor]
+                    mean = r_group.mean()
+                    adv = r_group - mean
+                    advantages[idx_tensor] = adv
+
+                    if self.scale_rewards == 'group':
+                        std = r_group.std() if len(idxs) > 1 else torch.tensor(0.0, device=device)
+                        group_stds[idx_tensor] = std
+
+                # normalize advantages
+                if self.advantage_estimator == 'rloo':
+                    # optional: implement rloo under query groups if you want (not necessary for your paper)
+                    pass
+
+                if self.scale_rewards == 'batch':
+                    # global std
+                    std = rewards_device.std() if rewards_device.numel() > 1 else torch.tensor(0.0, device=device)
+                    advantages = normalize_advantages(advantages, std.expand_as(advantages))
+                elif self.scale_rewards == 'group':
+                    advantages = normalize_advantages(advantages, group_stds)
+                elif self.scale_rewards in ['none', 'gdpo']:
+                    # gdpo is for multi-reward; for simplicity, keep same as none here
+                    pass
+
+                # logging: convert to a (num_groups, ?) tensor is not straightforward; log mean/std directly
+                mode = 'train' if self.model.training else 'eval'
+                # mean of group means
+                group_means = torch.tensor([rewards_device[torch.tensor(idxs, device=device)].mean()
+                                            for idxs in group_to_indices.values()],
+                                        device=device)
+                group_stds_for_log = torch.tensor([rewards_device[torch.tensor(idxs, device=device)].std()
+                                                if len(idxs) > 1 else 0.0
+                                                for idxs in group_to_indices.values()],
+                                                device=device)
+                self._metrics[mode]['reward'].append(group_means.mean().item())
+                self._metrics[mode]['reward_std'].append(group_stds_for_log.mean().item())
+                self._metrics[mode]['frac_reward_zero_std'].append(
+                    (group_stds_for_log == 0).float().mean().item()
+                )
+
+                # log per reward func (keep same style as existing)
+                for i, name in enumerate(self.reward_func_names):
+                    col = rewards_per_func[:, i]
+                    self._metrics[mode][f'rewards/{name}/mean'].append(torch.nanmean(col).item())
+                    self._metrics[mode][f'rewards/{name}/std'].append(nanstd(col).item())
+
+                log_rewards_all(rewards_per_func)
+                return advantages
+            
             grouped_rewards = rewards.view(-1, self.num_generations)
             K = self.num_generations
 
